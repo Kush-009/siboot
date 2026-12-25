@@ -821,7 +821,7 @@ class Run(unittest.TestCase):
         self.saved = {}
 
         def patch(owner, name, value):
-            self.saved[(owner, name)] = getattr(owner, name)
+            self.saved.setdefault((owner, name), getattr(owner, name))
             setattr(owner, name, value)
 
         self.patch = patch
@@ -1026,7 +1026,7 @@ class Tools(unittest.TestCase):
         self.saved = {}
 
         def patch(owner, name, value):
-            self.saved[(owner, name)] = getattr(owner, name)
+            self.saved.setdefault((owner, name), getattr(owner, name))
             setattr(owner, name, value)
 
         self.patch = patch
