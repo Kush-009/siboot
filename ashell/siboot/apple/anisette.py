@@ -35,6 +35,14 @@ SERVERS = [
     "https://win.ani.sidestore.io",
 ]
 
+# Upstream 2.7.0 reports Lill q offline. Do not auto-select a retired endpoint.
+RETIRED_SERVERS = frozenset({"https://anisette.lillq.me", "http://anisette.lillq.me"})
+
+
+def retired(server):
+    return server.rstrip("/").lower() in RETIRED_SERVERS
+
+
 AKD_USER_AGENT = "akd/1.0 CFNetwork/808.1.4"
 # "Mac OS X", not "macOS": since 2026-11-19 Apple answers a client info with
 # `<macOS;` with HTTP 503 (iloader #1203/#1205), the same Mac as
@@ -103,8 +111,12 @@ def claim_info(claim, advertised):
 def advertised(client, server):
     """What `server` advertises (/v3/client_info). Servers on Apple's Android
     library are refused: Apple turns down their token (-80046)."""
+    if retired(server):
+        raise RuntimeError("Lill q's anisette server is offline. Choose Auto in Settings > Anisette Server.")
     try:
         r = client.get(server + "/v3/client_info", timeout=30)
+        if r.status == 404:
+            raise RuntimeError("%s: anisette endpoint not found (HTTP 404). Check Settings > Anisette Server." % server)
         if not r.ok:
             raise http.HttpError("HTTP %d" % r.status)
         info = r.json()

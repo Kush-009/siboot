@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -26,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import helpers  # noqa: E402
 from helpers import identity, macho, make_ipa, scratch  # noqa: E402
 from siboot import app as app_mod, catalog, handoff, http as http_mod, install, main, mobiledata, sources, state, web  # noqa: E402
-from siboot.apple import portal  # noqa: E402
+from siboot.apple import gsa, portal  # noqa: E402
 from siboot.device import jit, services  # noqa: E402
 from siboot.pairing import identity as pairing_identity, netinfo  # noqa: E402
 from siboot.sign import bundle, p12  # noqa: E402
@@ -92,6 +93,32 @@ def ipa_bytes(bid="com.example.app", extra_files=()):
 
 
 # ---------------------------------------------------------------- catalog
+
+class SavedSessionReliability(unittest.TestCase):
+    def test_unavailable_saved_session_does_not_prompt_for_password(self):
+        app = app_mod.App()
+        account = gsa.Account(email="test@example.invalid")
+        with mock.patch.object(app.mobile, "require_internet"), \
+                mock.patch.object(gsa.Account, "load", return_value=account), \
+                mock.patch.object(gsa, "resume", side_effect=gsa.SavedSignInUnavailable("unavailable")), \
+                mock.patch.object(app, "ask") as ask:
+            with self.assertRaises(gsa.SavedSignInUnavailable):
+                app.apple()
+        ask.assert_not_called()
+
+    def test_saved_team_revalidated_against_current_account(self):
+        app = app_mod.App()
+        account = gsa.Account(email="test@example.invalid", adsid="test")
+        fake = mock.Mock()
+        fake.teams.return_value = [portal.Team("OTHERTEAM", "Other", "", True)]
+        with mock.patch.object(app_mod, "saved_team", return_value=("OLDTEAM", "Old", True)), \
+                mock.patch.object(app, "portal", return_value=fake), \
+                mock.patch.object(app, "choose") as choose:
+            with self.assertRaisesRegex(app_mod.Failure, "saved signing team"):
+                app.team((None, account))
+        fake.teams.assert_called_once()
+        choose.assert_not_called()
+
 
 class Catalog(unittest.TestCase):
     def test_tags_and_versions(self):
@@ -1063,6 +1090,17 @@ class Tools(unittest.TestCase):
         self.assertEqual(sorted(apps), ["com.example.quick.TEAM123456", "com.example.slow.TEAM123456"])
         self.assertEqual(apps["com.example.quick.TEAM123456"]["expires"], 1893553445)
         self.assertTrue(apps["com.example.quick.TEAM123456"]["by_siboot"])
+
+    def test_refresh_preserves_original_signing_team(self):
+        entry = install.Installed(bundle_id="com.example.other.OTHERTEAM", name="Other",
+                                  original_id="com.example.other", team="OTHERTEAM")
+        install.save([entry])
+        siboot = app_mod.App()
+        t = self.task(siboot, "apps", lambda a: a.refresh())
+        self.assertIn("does not match the verified team", t["error"])
+        self.assertEqual(self.profiles, [])
+        self.assertEqual(self.signed, [])
+        self.assertEqual(install.installed()[0].team, "OTHERTEAM")
 
     def command(self, *argv):
         """`siboot …` as typed: (its answer, what it printed)."""

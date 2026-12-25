@@ -1,3 +1,15 @@
+> **Kush-009 experimental fork, 2.4.1-kush.1:** This branch retains the original
+> siBoot implementation and notices. It excludes the retired Lill q endpoint
+> from automatic selection, preserves saved sign-ins on transport errors, stops
+> on Apple's explicit -29004 refusal, revalidates the selected signing team,
+> and prevents a refresh from changing the recorded team or bundle identifier.
+> It does not bypass authentication, and successful new sign-in on a device
+> has not been verified. This is a source-only development branch, not an
+> official upstream release. The original checked-in bootstrap archive and
+> install.sh remain unchanged. Build a local test archive with build.py;
+> do not use the upstream bootstrap to install these unbuilt source changes.
+> The existing updater continues to retrieve official upstream releases.
+
 # siboot for a-Shell
 
 SideInstaller, from a terminal. siboot installs SideInstaller, SideStore,

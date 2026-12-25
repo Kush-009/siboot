@@ -247,6 +247,7 @@ class App:
         self.apple_lock = threading.Lock()
         self.session = None
         self.apple_pair = None      # (GrandSlam, Account)
+        self.verified_team = None  # (Account, Team), validated by listTeams for this live sign-in
         self.answers = {}           # question id -> [Event, answer]
         self.job = 0                # which install or task runs: a cancelled one ends without a word
         self.current = None         # its Cancel (an Event), which its thread also has in `local`
@@ -800,6 +801,10 @@ class App:
                 try:
                     self.apple_pair = gsa.resume()
                     return self.apple_pair
+                except (gsa.Stop, gsa.ServiceRefused):
+                    # A fresh password cannot fix a refused or unavailable environment.
+                    # Keep the saved session, and require an explicit later retry.
+                    raise
                 except Exception as e:
                     log("apple: the saved sign-in didn't work (%s); asking for the password" % e)
             answer = self.ask("signin", "Sign in with your Apple ID", "Your password goes only to Apple and is "
@@ -835,14 +840,18 @@ class App:
     def team(self, apple):
         """The team that signs: saved, or asked once when Apple lists several."""
         saved = saved_team()
-        if saved and saved[2] is not None:
-            return portal_mod.Team(saved[0], saved[1], "", saved[2])
+        if saved and self.verified_team and self.verified_team[0] is apple[1] and self.verified_team[1].id == saved[0]:
+            return self.verified_team[1]
         self.status("Reading your developer teams")
         teams = self.portal(apple).teams()
         if not teams:
             raise Failure("This Apple ID has no developer team.")
-        team = teams[0]
-        if len(teams) > 1:
+        matched = next((t for t in teams if saved and t.id == saved[0]), None)
+        if saved and matched is None:
+            raise Failure("The saved signing team is not available to this Apple ID. Sign in with the original account "
+                          "or explicitly choose another team in Settings. No app has been re-signed.")
+        team = matched or teams[0]
+        if not matched and len(teams) > 1:
             labels = ["%s · %s (%s)" % ("Free" if t.free else "Paid", t.name, t.id) for t in teams]
             pick = self.choose("Which team signs?", "Free teams' apps last 7 days, paid teams' a year.", labels)
             if pick not in labels:
@@ -852,6 +861,7 @@ class App:
             state.write_private(state.path("team"), "%s\n%s\n%s" % (team.id, team.name, "free" if team.free else "paid"))
         except OSError:
             pass
+        self.verified_team = (apple[1], team)
         with self.lock:
             self.i["account"].update(team=team.id, team_name=team.name, free=team.free)
         return team
@@ -1333,13 +1343,18 @@ class App:
         self.mobile.require_internet("refresh")
         apple = self.apple()
         team = self.team(apple)
+        failed = ["%s: original signing team %s does not match the verified team %s." %
+                  (e.name, e.team or "unknown", team.id) for e in entries if e.team != team.id]
+        entries = [e for e in entries if e.team == team.id]
+        if not entries:
+            raise Failure("No apps were refreshed. " + " ".join(failed))
         ctx = self.context(apple, team)
         sh = install.shared(ctx)
         try:
             on_device = [_text(a, "CFBundleIdentifier") for a in services.installed_apps(session)]
         except Exception:
             on_device = []
-        done, failed = [], []
+        done = []
         record = flow.load_record()
         for entry in entries:
             if on_device and entry.bundle_id not in on_device:
@@ -1355,6 +1370,8 @@ class App:
                     if not os.path.isfile(entry.ipa):
                         raise Failure("%s: its IPA is gone; install it again from the Install tab" % entry.name)
                     prepared = install.sign(ctx, sh, entry.ipa, catalog.from_key(entry.build), record)
+                    if prepared.bundle_id != entry.bundle_id:
+                        raise Failure("Refresh would change the installed bundle identifier; stopped.")
                     install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
                     entry.cert_serial = prepared.cert_serial
                     expires = prepared.expires
@@ -1783,6 +1800,7 @@ class App:
 
     def sign_out(self):
         self.apple_pair = None
+        self.verified_team = None
         for f in ("account.plist", "team", "anisette-server"):
             try:
                 os.remove(state.path(f))
@@ -1793,6 +1811,7 @@ class App:
             self.i["certs"] = self.i["app_ids"] = None
 
     def forget_team(self):
+        self.verified_team = None
         try:
             os.remove(state.path("team"))
         except OSError:

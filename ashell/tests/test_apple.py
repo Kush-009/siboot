@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -30,6 +31,52 @@ from siboot import crypto, http as bhttp, srp  # noqa: E402
 from siboot.apple import gsa  # noqa: E402
 
 ORACLE = os.environ.get("ORACLE")
+
+
+class SignInReliability(unittest.TestCase):
+    def test_environment_mismatch_stops_without_another_login(self):
+        server = "https://example.invalid"
+        gs = mock.Mock()
+        gs.info = {"client_info": "test"}
+        error = {"Status": {"ec": -29004, "em": "possible environment mismatch"}}
+        with mock.patch.object(gsa, "candidate_servers", return_value=[server, "https://second.invalid"]), \
+                mock.patch.object(gsa, "saved_route", return_value=None), \
+                mock.patch.object(gsa.anisette, "advertised", return_value={}), \
+                mock.patch.object(gsa, "GrandSlam", return_value=gs), \
+                mock.patch.object(gsa, "login_on", side_effect=lambda *a: gsa.check(error)) as login, \
+                mock.patch.object(gsa, "_save_route") as save:
+            with self.assertRaisesRegex(gsa.EnvironmentMismatch, "-29004"):
+                gsa.login("test@example.invalid", "unused", mock.Mock(), mock.Mock(), mock.Mock())
+        self.assertEqual(login.call_count, 1)
+        save.assert_not_called()
+        gs.anisette.forget.assert_not_called()
+
+    def test_retired_server_excluded_in_auto(self):
+        retired = "https://anisette.lillq.me"
+        client = mock.Mock()
+        client.get.return_value.json.return_value = {"servers": [{"kind": 2, "address": retired}]}
+        with mock.patch.object(gsa.anisette, "chosen", return_value=None), \
+                mock.patch.object(gsa, "saved_route", return_value=(retired, gsa.anisette.ADVERTISED)):
+            self.assertNotIn(retired, gsa.candidate_servers(client))
+        with mock.patch.object(gsa.anisette, "chosen", return_value=retired):
+            self.assertEqual(gsa.candidate_servers(client), [retired])
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                gsa.anisette.advertised(client, retired)
+
+    def test_saved_session_unavailable_is_not_a_password_failure(self):
+        saved = gsa.Account(email="test@example.invalid", adsid="test", xcode_token="token",
+                            xcode_expiry_ms=9999999999999)
+        with mock.patch.object(gsa.Account, "load", return_value=saved), \
+                mock.patch.object(gsa, "saved_route", return_value=("https://example.invalid", gsa.anisette.ADVERTISED)), \
+                mock.patch.object(gsa.anisette, "advertised", side_effect=RuntimeError("HTTP 404")), \
+                mock.patch.object(gsa, "GrandSlam") as gs:
+            with self.assertRaisesRegex(gsa.SavedSignInUnavailable, "preserved"):
+                gsa.resume()
+        gs.assert_not_called()
+
+    def test_no_token_is_never_fresh(self):
+        self.assertFalse(gsa.Account(email="test@example.invalid", adsid="test",
+                                     xcode_expiry_ms=9999999999999).token_fresh())
 
 
 class Headers:

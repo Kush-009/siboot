@@ -69,6 +69,19 @@ class Stop(LoginError):
     """Retrying cannot help now (429, locked account)."""
 
 
+class EnvironmentMismatch(Stop):
+    """Apple rejected the sign-in environment; do not retry it automatically."""
+
+    def __str__(self):
+        return ("Apple refused this sign-in environment (-29004), before checking your password. "
+                "No further sign-in attempts were made. Keep your saved session and try again later "
+                "or use a supported signing method.")
+
+
+class SavedSignInUnavailable(Stop):
+    """A saved sign-in cannot currently be contacted; retain it for later."""
+
+
 class Cancelled(LoginError):
     def __str__(self):
         return "sign-in cancelled"
@@ -85,6 +98,8 @@ def check(response):
         return
     what = "%d %s" % (code, status.get("em") or "")
     log("gsa: Apple answered %s" % what)
+    if code == -29004:
+        raise EnvironmentMismatch(what)
     if code in (-20101, -20970, -22406):
         raise WrongPassword(what)
     if code in (-80045, -80046, -23782, -22410):   # -22410: an identity provisioned under another client info
@@ -230,7 +245,7 @@ class Account:
         return a if a.email else None
 
     def token_fresh(self):
-        return self.xcode_expiry_ms > time.time() * 1000 + 10 * 60 * 1000
+        return bool(self.xcode_token and self.adsid and self.email) and self.xcode_expiry_ms > time.time() * 1000 + 10 * 60 * 1000
 
 
 def _session_hmac(key, label):
@@ -293,6 +308,8 @@ def srp_login(gs, email, password):
                              "u": email})
 
     r1 = _post(gs, url, init(headers))
+    if isinstance(r1.get("Status"), dict) and r1["Status"].get("ec") == -29004:
+        check(r1)
     # Windows-library servers get hsc 434 (-22421) on a machine's first
     # sign-in, with resync data for ADI; once applied, the same request works.
     sim = _resync_sim(r1)
@@ -664,7 +681,7 @@ def candidate_servers(client):
     if c:
         return [c]
     route = saved_route()
-    out = [route[0]] if route else []
+    out = [route[0]] if route and not anisette.retired(route[0]) else []
     out += [s for s in anisette.SERVERS if s not in out]
     try:
         listed = client.get(SERVER_LIST, timeout=10).json().get("servers") or []
@@ -673,7 +690,7 @@ def candidate_servers(client):
     for s in listed:
         if isinstance(s, dict) and s.get("kind") in (1, 2) and isinstance(s.get("address"), str):
             a = s["address"].rstrip("/")
-            if a.startswith("https://") and a not in out:
+            if a.startswith("https://") and a not in out and not anisette.retired(a):
                 out.append(a)
     return out
 
@@ -689,7 +706,7 @@ def login(email, password, ask, status, store_client):
       again on other servers (Apple decides it by the client).
     * -20101/-20970/-22406 (credentials) stop at once: more attempts with the
       same password risk a lock.
-    * 429 and a locked account stop at once."""
+    * -29004, 429 and a locked account stop at once."""
     email = email.strip().lower()
     last = Other("no anisette server answered")
     refused, no_code, attempts = [], [], 0
@@ -749,12 +766,19 @@ def resume():
     account = Account.load()
     if account is None:
         raise RuntimeError("not signed in")
-    route = saved_route() or (anisette.chosen() or anisette.SERVERS[0], anisette.ADVERTISED)
-    adv = anisette.advertised(http_client(), route[0])
-    gs = GrandSlam(route[0], adv, route[1])
+    route = saved_route()
+    if route is None:
+        raise RuntimeError("saved sign-in has no bound server; sign in again")
+    try:
+        adv = anisette.advertised(http_client(), route[0])
+        gs = GrandSlam(route[0], adv, route[1])
+    except RuntimeError as e:
+        raise SavedSignInUnavailable("Saved sign-in preserved; its server is unavailable: %s" % e) from e
     if not account.token_fresh():
         try:
             app_token(gs, account)
+        except (Stop, ServiceRefused):
+            raise
         except LoginError as e:
             raise RuntimeError(str(e)) from e
         try:
